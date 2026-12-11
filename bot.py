@@ -1,5 +1,6 @@
 import asyncio
 import logging
+from html import escape
 from datetime import datetime
 
 from aiogram import Bot, Dispatcher, F
@@ -9,7 +10,16 @@ from aiogram.filters import CommandStart, Command
 from aiogram.types import Message, ReplyKeyboardMarkup, KeyboardButton
 
 import config
-from database import init_db, create_appeal, set_user_state, get_user_state
+from database import (
+    init_db,
+    create_appeal,
+    set_user_state,
+    get_user_state,
+    start_pending_appeal,
+    add_pending_message,
+    get_pending_messages,
+    delete_pending_appeal,
+)
 
 # Настройка логирования
 logging.basicConfig(
@@ -43,9 +53,10 @@ def get_main_keyboard() -> ReplyKeyboardMarkup:
 
 
 def get_cancel_keyboard() -> ReplyKeyboardMarkup:
-    """Клавиатура с кнопкой отмены в режиме ввода жалобы."""
+    """Клавиатура завершения или отмены жалобы."""
     return ReplyKeyboardMarkup(
         keyboard=[
+            [KeyboardButton(text="✅ Завершить жалобу")],
             [KeyboardButton(text="❌ Отмена")]
         ],
         resize_keyboard=True
@@ -61,9 +72,9 @@ async def cmd_start(message: Message):
     await asyncio.to_thread(set_user_state, user_id, None)
 
     welcome_text = (
-        "👋 <b>Привет! Это анонимный бот оперотряда общежития.</b>\n\n"
+        "👋 <b>Привет! Это бот оперотряда общежития.</b>\n\n"
         "Здесь ты можешь сообщить о нарушении, проблеме или происшествии. "
-        "Все обращения передаются строго анонимно: твоё имя, username и ID нигде не раскрываются.\n\n"
+        "Вместе с жалобой в группу оперотряда передаются имя, username и ID автора.\n\n"
         "👇 <b>Чтобы отправить обращение, нажми кнопку «📝 Подать жалобу» ниже.</b>"
     )
     await message.answer(welcome_text, reply_markup=get_main_keyboard())
@@ -101,8 +112,8 @@ async def cmd_help(message: Message):
         "ℹ️ <b>Как пользоваться ботом:</b>\n\n"
         "1. Нажмите кнопку <b>«📝 Подать жалобу»</b> (или команду /complaint).\n"
         "2. Отправьте описание ситуации, фото, видео или документ.\n"
-        "3. Бот зарегистрирует обращение под уникальным номером и анонимно передаст оперотряду.\n"
-        "4. Ваши личные данные <b>100% скрыты</b> — никто не узнает автора жалобы."
+        "3. Бот зарегистрирует обращение под уникальным номером и передаст оперотряду.\n"
+        "4. В уведомлении будут указаны <b>ваш username, имя и Telegram ID</b>."
     )
     await message.answer(help_text, reply_markup=get_main_keyboard())
 
@@ -112,6 +123,7 @@ async def cmd_help(message: Message):
 async def cmd_cancel(message: Message):
     """Отмена текущего ввода жалобы."""
     user_id = message.from_user.id if message.from_user else 0
+    await asyncio.to_thread(delete_pending_appeal, user_id)
     await asyncio.to_thread(set_user_state, user_id, None)
 
     await message.answer(
@@ -125,19 +137,115 @@ async def cmd_cancel(message: Message):
 async def cmd_make_complaint(message: Message):
     """Переход в режим ожидания жалобы от пользователя."""
     user_id = message.from_user.id if message.from_user else 0
+    await asyncio.to_thread(start_pending_appeal, user_id)
     await asyncio.to_thread(set_user_state, user_id, "waiting_for_complaint")
 
     prompt_text = (
         "✍️ <b>Опишите суть вашей жалобы:</b>\n\n"
         "Укажите важные детали (номер комнаты, этаж, что произошло).\n"
         "Вы также можете отправить <b>фото, видео, голосовое сообщение или файл</b>.\n\n"
-        "<i>Следующее ваше сообщение будет анонимно передано дежурным оперотряда.</i>\n"
+        "<i>Прикрепляйте текст, фото, видео или файл. Когда всё готово — нажмите "
+        "«✅ Завершить жалобу».</i>\n"
         "<i>(Если передумали — нажмите кнопку «❌ Отмена» ниже)</i>"
     )
     await message.answer(prompt_text, reply_markup=get_cancel_keyboard())
 
 
 # ================== ПРИЕМ И ОБРАБОТКА ОБРАЩЕНИЙ ==================
+
+@dp.message(F.text == "✅ Завершить жалобу", F.chat.type == "private")
+@dp.message(Command("finish", "done"), F.chat.type == "private")
+async def finish_complaint(message: Message):
+    """Завершает черновик жалобы и отправляет все сообщения в группу."""
+    user_id = message.from_user.id if message.from_user else 0
+    state = await asyncio.to_thread(get_user_state, user_id)
+
+    if state != "waiting_for_complaint":
+        await message.answer(
+            "Нет незавершенной жалобы. Нажмите «📝 Подать жалобу», чтобы начать.",
+            reply_markup=get_main_keyboard()
+        )
+        return
+
+    pending_messages = await asyncio.to_thread(get_pending_messages, user_id)
+    if not pending_messages:
+        await message.answer(
+            "Сначала прикрепите хотя бы одно сообщение к жалобе.",
+            reply_markup=get_cancel_keyboard()
+        )
+        return
+
+    first_message = pending_messages[0]
+    appeal_id = await asyncio.to_thread(
+        create_appeal,
+        user_id,
+        first_message["content_type"],
+        first_message["preview_text"]
+    )
+    await asyncio.to_thread(delete_pending_appeal, user_id)
+    await asyncio.to_thread(set_user_state, user_id, None)
+
+    now_str = datetime.now().strftime("%d.%m.%Y в %H:%M")
+    logger.info(
+        f"Получено новое обращение #{appeal_id:04d} "
+        f"(сообщений: {len(pending_messages)})"
+    )
+
+    if config.GROUP_CHAT_ID:
+        try:
+            from_user = message.from_user
+            if from_user:
+                username = f"@{from_user.username}" if from_user.username else "не указан"
+                full_name = " ".join(
+                    part for part in (from_user.first_name, from_user.last_name) if part
+                )
+                author_link = (
+                    f'<a href="tg://user?id={from_user.id}">'
+                    f"{escape(username)}</a>"
+                )
+                author_name = escape(full_name or "не указано")
+                author_id = from_user.id
+            else:
+                author_link = "неизвестен"
+                author_name = "неизвестно"
+                author_id = "неизвестен"
+
+            header = (
+                f"🚨 <b>Новое обращение #{appeal_id:04d}</b>\n"
+                f"👤 <b>Автор:</b> {author_link}\n"
+                f"🏷 <b>Имя:</b> {author_name}\n"
+                f"🆔 <b>Telegram ID:</b> <code>{author_id}</code>\n"
+                f"📅 <i>{now_str}</i>\n"
+                f"🔓 <i>Статус: Неанонимно</i>\n"
+                f"────────────────────────"
+            )
+            await bot.send_message(chat_id=config.GROUP_CHAT_ID, text=header)
+            for pending_message in pending_messages:
+                await bot.copy_message(
+                    chat_id=config.GROUP_CHAT_ID,
+                    from_chat_id=message.chat.id,
+                    message_id=pending_message["message_id"]
+                )
+            logger.info(
+                f"Обращение #{appeal_id:04d} переслано в группу "
+                f"{config.GROUP_CHAT_ID}"
+            )
+        except Exception as e:
+            logger.error(f"Ошибка при пересылке обращения в группу: {e}")
+    else:
+        logger.warning(
+            f"GROUP_CHAT_ID не настроен! Обращение #{appeal_id:04d} "
+            "сохранено в базу данных."
+        )
+
+    confirmation_text = (
+        "🛡️ <b>Обращение принято!</b>\n\n"
+        f"Ваша жалоба зарегистрирована под номером <b>#{appeal_id:04d}</b> "
+        "и передана оперативному отряду.\n\n"
+        "🤝 <i>Спасибо за неравнодушие! Обращение передано вместе с данными "
+        "вашего профиля. Ситуация будет проверена.</i>"
+    )
+    await message.answer(confirmation_text, reply_markup=get_main_keyboard())
 
 @dp.message(F.chat.type == "private")
 async def handle_private_message(message: Message):
@@ -152,7 +260,7 @@ async def handle_private_message(message: Message):
     # Если пользователь НЕ нажимал "Подать жалобу"
     if state != "waiting_for_complaint":
         await message.answer(
-            "👋 Чтобы отправить анонимное обращение оперативному отряду, "
+            "👋 Чтобы отправить обращение оперативному отряду, "
             "нажмите кнопку <b>«📝 Подать жалобу»</b> ниже 👇",
             reply_markup=get_main_keyboard()
         )
@@ -162,53 +270,19 @@ async def handle_private_message(message: Message):
     content_type = message.content_type
     preview_text = message.text or message.caption or f"[{content_type}]"
 
-    # Регистрируем жалобу в базе
-    appeal_id = await asyncio.to_thread(
-        create_appeal,
+    await asyncio.to_thread(
+        add_pending_message,
         user_id,
+        message.message_id,
         str(content_type),
         preview_text[:200]
     )
 
-    # Сбрасываем состояние пользователя обратно
-    await asyncio.to_thread(set_user_state, user_id, None)
-
-    now_str = datetime.now().strftime("%d.%m.%Y в %H:%M")
-    logger.info(f"Получено новое обращение #{appeal_id:04d} (тип: {content_type})")
-
-    # Пересылаем в группу оперотряда
-    if config.GROUP_CHAT_ID:
-        try:
-            header = (
-                f"🚨 <b>Новое анонимное обращение #{appeal_id:04d}</b>\n"
-                f"📅 <i>{now_str}</i>\n"
-                f"🔒 <i>Статус: Анонимно</i>\n"
-                f"────────────────────────"
-            )
-            await bot.send_message(
-                chat_id=config.GROUP_CHAT_ID,
-                text=header
-            )
-            await bot.copy_message(
-                chat_id=config.GROUP_CHAT_ID,
-                from_chat_id=message.chat.id,
-                message_id=message.message_id
-            )
-            logger.info(f"Обращение #{appeal_id:04d} переслано в группу {config.GROUP_CHAT_ID}")
-        except Exception as e:
-            logger.error(f"Ошибка при пересылке обращения в группу: {e}")
-    else:
-        logger.warning(f"GROUP_CHAT_ID не настроен! Обращение #{appeal_id:04d} сохранено в базу данных.")
-
-    # Подтверждение пользователю
-    confirmation_text = (
-        "🛡️ <b>Обращение принято!</b>\n\n"
-        f"Ваша жалоба зарегистрирована под номером <b>#{appeal_id:04d}</b> "
-        "и передана оперативному отряду.\n\n"
-        "🤝 <i>Спасибо за неравнодушие! Обращение передано строго анонимно. "
-        "Ситуация будет проверена.</i>"
+    await message.answer(
+        "📎 <b>Сообщение прикреплено.</b>\n"
+        "Можно добавить ещё одно сообщение или нажать «✅ Завершить жалобу».",
+        reply_markup=get_cancel_keyboard()
     )
-    await message.answer(confirmation_text, reply_markup=get_main_keyboard())
 
 
 # ===================== ТОЧКА ВХОДА (ЛОКАЛЬНЫЙ ЗАПУСК) =====================

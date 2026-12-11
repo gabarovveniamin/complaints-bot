@@ -30,6 +30,21 @@ def init_db():
                 state TEXT NOT NULL
             )
         """)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS pending_appeals (
+                user_id INTEGER PRIMARY KEY,
+                created_at TEXT NOT NULL
+            )
+        """)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS pending_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                message_id INTEGER NOT NULL,
+                content_type TEXT NOT NULL,
+                preview_text TEXT
+            )
+        """)
         conn.commit()
 
 
@@ -70,3 +85,64 @@ def get_user_state(user_id: int) -> str | None:
         cursor.execute("SELECT state FROM user_states WHERE user_id = ?", (user_id,))
         row = cursor.fetchone()
         return row[0] if row else None
+
+
+def start_pending_appeal(user_id: int):
+    """Начинает новый черновик жалобы и удаляет старый."""
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.cursor()
+        cursor.execute("DELETE FROM pending_messages WHERE user_id = ?", (user_id,))
+        cursor.execute(
+            """
+            INSERT INTO pending_appeals (user_id, created_at) VALUES (?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET created_at = excluded.created_at
+            """,
+            (user_id, now_str)
+        )
+        conn.commit()
+
+
+def add_pending_message(
+    user_id: int,
+    message_id: int,
+    content_type: str,
+    preview_text: str | None = None
+):
+    """Добавляет сообщение в текущий черновик жалобы."""
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            INSERT INTO pending_messages (user_id, message_id, content_type, preview_text)
+            VALUES (?, ?, ?, ?)
+            """,
+            (user_id, message_id, content_type, preview_text)
+        )
+        conn.commit()
+
+
+def get_pending_messages(user_id: int) -> list[dict]:
+    """Возвращает сообщения текущего черновика в порядке добавления."""
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.row_factory = sqlite3.Row
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT message_id, content_type, preview_text
+            FROM pending_messages
+            WHERE user_id = ?
+            ORDER BY id
+            """,
+            (user_id,)
+        )
+        return [dict(row) for row in cursor.fetchall()]
+
+
+def delete_pending_appeal(user_id: int):
+    """Удаляет черновик жалобы и все прикрепленные сообщения."""
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.cursor()
+        cursor.execute("DELETE FROM pending_messages WHERE user_id = ?", (user_id,))
+        cursor.execute("DELETE FROM pending_appeals WHERE user_id = ?", (user_id,))
+        conn.commit()

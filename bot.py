@@ -5,6 +5,7 @@ from datetime import datetime
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.enums import ParseMode
+from aiogram.exceptions import TelegramAPIError, TelegramForbiddenError
 from aiogram.client.default import DefaultBotProperties
 from aiogram.filters import CommandStart, Command
 from aiogram.types import Message, ReplyKeyboardMarkup, KeyboardButton
@@ -19,6 +20,8 @@ from database import (
     add_pending_message,
     get_pending_messages,
     delete_pending_appeal,
+    register_user,
+    get_all_users,
 )
 
 # Настройка логирования
@@ -37,6 +40,14 @@ if config.BOT_TOKEN:
 else:
     bot = None
 dp = Dispatcher()
+
+
+@dp.message.middleware()
+async def track_private_user(handler, event: Message, data):
+    """Регистрирует каждого пользователя, который написал боту."""
+    if event.chat.type == "private" and event.from_user:
+        await asyncio.to_thread(register_user, event.from_user.id)
+    return await handler(event, data)
 
 
 # ===================== КЛАВИАТУРЫ =====================
@@ -102,6 +113,52 @@ async def cmd_get_id(message: Message):
         )
 
     await message.answer(response)
+
+
+@dp.message(Command("broadcast"), F.chat.type == "private")
+async def cmd_broadcast(message: Message):
+    """Отправляет уведомление всем известным пользователям бота."""
+    user_id = message.from_user.id if message.from_user else 0
+    if config.ADMIN_USER_ID is None or user_id != config.ADMIN_USER_ID:
+        await message.answer("❌ Эта команда доступна только администратору.")
+        return
+
+    text = message.text or ""
+    parts = text.split(maxsplit=1)
+    if len(parts) < 2 or not parts[1].strip():
+        await message.answer(
+            "Введите текст после команды, например:\n"
+            "<code>/broadcast Прожмите /start, чтобы применить изменения.</code>"
+        )
+        return
+
+    broadcast_text = parts[1].strip()
+    user_ids = await asyncio.to_thread(get_all_users)
+    sent = 0
+    blocked = 0
+
+    for target_user_id in user_ids:
+        try:
+            await bot.send_message(
+                chat_id=target_user_id,
+                text=escape(broadcast_text)
+            )
+            sent += 1
+        except TelegramForbiddenError:
+            blocked += 1
+            logger.warning(
+                f"Пользователь {target_user_id} заблокировал бота или удалил чат"
+            )
+        except TelegramAPIError as e:
+            logger.error(f"Не удалось отправить уведомление пользователю {target_user_id}: {e}")
+        await asyncio.sleep(0.05)
+
+    await message.answer(
+        f"✅ Рассылка завершена.\n"
+        f"• Отправлено: <b>{sent}</b>\n"
+        f"• Недоступно: <b>{blocked}</b>\n"
+        f"• Всего пользователей: <b>{len(user_ids)}</b>"
+    )
 
 
 @dp.message(F.text.in_({"ℹ️ Как это работает", "Помощь"}), F.chat.type == "private")

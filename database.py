@@ -45,6 +45,24 @@ def init_db():
                 preview_text TEXT
             )
         """)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS users (
+                user_id INTEGER PRIMARY KEY,
+                created_at TEXT NOT NULL
+            )
+        """)
+        cursor.execute("""
+            INSERT OR IGNORE INTO users (user_id, created_at)
+            SELECT user_id, MIN(created_at)
+            FROM appeals
+            WHERE user_id IS NOT NULL
+            GROUP BY user_id
+        """)
+        cursor.execute("""
+            INSERT OR IGNORE INTO users (user_id, created_at)
+            SELECT user_id, datetime('now')
+            FROM user_states
+        """)
         conn.commit()
 
 
@@ -146,3 +164,26 @@ def delete_pending_appeal(user_id: int):
         cursor.execute("DELETE FROM pending_messages WHERE user_id = ?", (user_id,))
         cursor.execute("DELETE FROM pending_appeals WHERE user_id = ?", (user_id,))
         conn.commit()
+
+
+def register_user(user_id: int):
+    """Добавляет пользователя в список для рассылки."""
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            INSERT INTO users (user_id, created_at) VALUES (?, ?)
+            ON CONFLICT(user_id) DO NOTHING
+            """,
+            (user_id, now_str)
+        )
+        conn.commit()
+
+
+def get_all_users() -> list[int]:
+    """Возвращает Telegram ID всех известных пользователей."""
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT user_id FROM users ORDER BY user_id")
+        return [row[0] for row in cursor.fetchall()]

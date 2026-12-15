@@ -190,6 +190,15 @@ async def send_chat_report(session: dict, token: str, score: int):
     if not config.GROUP_CHAT_ID:
         logger.error("GROUP_CHAT_ID не настроен: отчёт по чату не отправлен")
         return
+    caption = f"📋 Чат по обращению #{session['appeal_id']:04d} завершён. Оценка оператора: {score}/5"
+    try:
+        # Сначала гарантированно отправляем группе сам результат оценки.
+        await bot.send_message(chat_id=config.GROUP_CHAT_ID, text=caption)
+        logger.info("Оценка по обращению #%04d отправлена в группу %s", session["appeal_id"], config.GROUP_CHAT_ID)
+    except Exception:
+        logger.exception("Не удалось отправить оценку в группу %s", config.GROUP_CHAT_ID)
+        return
+
     try:
         messages = await asyncio.to_thread(get_chat_messages, token)
         if not messages:
@@ -202,13 +211,13 @@ async def send_chat_report(session: dict, token: str, score: int):
         await bot.send_document(
             chat_id=config.GROUP_CHAT_ID,
             document=(f"chat_{session['appeal_id']:04d}.pdf", pdf),
-            caption=f"📋 Чат по обращению #{session['appeal_id']:04d} завершён. Оценка оператора: {score}/5"
+            caption=f"📄 История анонимной переписки · #{session['appeal_id']:04d}"
         )
     except Exception:
-        logger.exception("Не удалось сформировать или отправить PDF чата; отправляю текстовый отчёт")
+        logger.exception("Оценка отправлена, но не удалось сформировать или отправить PDF чата")
         try:
             messages = await asyncio.to_thread(get_chat_messages, token)
-            report = [f"📋 Чат #{session['appeal_id']:04d} завершён. Оценка оператора: {score}/5"]
+            report = [f"Текстовая история чата #{session['appeal_id']:04d}:"]
             for item in messages:
                 label = "Автор" if item["sender_role"] == "author" else "Оператор"
                 report.append(f"{label} · {item['created_at']}: {item['content'] or '[' + item['content_type'] + ']'}")

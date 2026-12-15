@@ -93,6 +93,8 @@ def create_appeal(user_id: int, content_type: str, preview_text: str | None = No
             cursor.execute("ALTER TABLE anonymous_chats ADD COLUMN operator_id INTEGER")
         if "status" not in columns:
             cursor.execute("ALTER TABLE anonymous_chats ADD COLUMN status TEXT NOT NULL DEFAULT 'new'")
+        if "rating" not in columns:
+            cursor.execute("ALTER TABLE anonymous_chats ADD COLUMN rating INTEGER")
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS anonymous_chat_messages (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -103,8 +105,6 @@ def create_appeal(user_id: int, content_type: str, preview_text: str | None = No
                 created_at TEXT NOT NULL
             )
         """)
-        if "rating" not in columns:
-            cursor.execute("ALTER TABLE anonymous_chats ADD COLUMN rating INTEGER")
         conn.commit()
         return cursor.lastrowid
 
@@ -271,5 +271,8 @@ def get_chat_messages(token: str) -> list[dict]:
 
 def set_chat_rating(token: str, rating: int):
     with sqlite3.connect(DB_PATH) as conn:
-        conn.execute("UPDATE anonymous_chats SET rating = ? WHERE token = ?", (rating, token))
+        conn.execute(
+            "UPDATE anonymous_chats SET rating = ? WHERE token = ? AND rating IS NULL",
+            (rating, token)
+        )
         conn.commit()

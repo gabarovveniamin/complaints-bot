@@ -10,7 +10,7 @@ from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramAPIError, TelegramForbiddenError
 from aiogram.client.default import DefaultBotProperties
 from aiogram.filters import CommandStart, Command
-from aiogram.types import Message, ReplyKeyboardMarkup, KeyboardButton, InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram.types import Message, ReplyKeyboardMarkup, KeyboardButton
 
 import config
 from database import (
@@ -88,13 +88,6 @@ def get_chat_keyboard() -> ReplyKeyboardMarkup:
         keyboard=[[KeyboardButton(text="🔒 Завершить чат")]],
         resize_keyboard=True
     )
-
-
-def get_rating_keyboard(token: str) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text=str(score), callback_data=f"rate:{token}:{score}")
-        for score in range(1, 6)
-    ]])
 
 
 def build_chat_pdf(appeal_id: int, messages: list[dict], rating: int) -> BytesIO:
@@ -193,34 +186,19 @@ async def cmd_anonymous_chat_start(message: Message):
         )
 
 
-@dp.callback_query(F.data.startswith("rate:"))
-async def rate_operator(callback):
-    _, token, score_text = callback.data.split(":", 2)
-    score = int(score_text)
-    session = await asyncio.to_thread(get_anonymous_chat, token)
-    if not session or session["user_id"] != callback.from_user.id or session["status"] != "closed":
-        await callback.answer("Оценка недоступна.", show_alert=True)
+async def send_chat_report(session: dict, token: str, score: int):
+    if not config.GROUP_CHAT_ID:
         return
-    if session.get("rating") is not None:
-        await callback.answer("Вы уже оценили этот чат.", show_alert=True)
-        return
-    await asyncio.to_thread(set_chat_rating, token, score)
-    await callback.answer("Оценка сохранена")
     try:
-        await callback.message.edit_text(f"Спасибо за оценку: {score}/5 ⭐")
-    except TelegramAPIError:
-        pass
-    if config.GROUP_CHAT_ID:
-        try:
-            messages = await asyncio.to_thread(get_chat_messages, token)
-            pdf = await asyncio.to_thread(build_chat_pdf, session["appeal_id"], messages, score)
-            await bot.send_document(
-                chat_id=config.GROUP_CHAT_ID,
-                document=(f"chat_{session['appeal_id']:04d}.pdf", pdf),
-                caption=f"📋 Чат по обращению #{session['appeal_id']:04d} завершён. Оценка оператора: {score}/5"
-            )
-        except Exception:
-            logger.exception("Не удалось сформировать или отправить PDF чата")
+        messages = await asyncio.to_thread(get_chat_messages, token)
+        pdf = await asyncio.to_thread(build_chat_pdf, session["appeal_id"], messages, score)
+        await bot.send_document(
+            chat_id=config.GROUP_CHAT_ID,
+            document=(f"chat_{session['appeal_id']:04d}.pdf", pdf),
+            caption=f"📋 Чат по обращению #{session['appeal_id']:04d} завершён. Оценка оператора: {score}/5"
+        )
+    except Exception:
+        logger.exception("Не удалось сформировать или отправить PDF чата")
 
 
 @dp.message(CommandStart(), F.chat.type == "private")
@@ -466,19 +444,32 @@ async def handle_private_message(message: Message):
                     )
                 except TelegramAPIError:
                     logger.info("Собеседник недоступен при закрытии анонимного чата")
-                await message.answer(
-                    "Оцените работу оператора от 1 до 5:",
-                    reply_markup=get_rating_keyboard(token)
-                )
+                await message.answer("Оцените работу оператора: напишите цифру от 1 до 5.")
             else:
                 try:
                     await bot.send_message(
                         session["user_id"],
-                        "🔒 Анонимный чат завершён. Оцените работу оператора от 1 до 5:",
-                        reply_markup=get_rating_keyboard(token)
+                        "🔒 Анонимный чат завершён. Оцените работу оператора: напишите цифру от 1 до 5."
                     )
                 except TelegramAPIError:
                     logger.info("Автор недоступен для оценки чата")
+        return
+
+    if state and state.startswith("rating:"):
+        token = state.split(":", 1)[1]
+        session = await asyncio.to_thread(get_anonymous_chat, token)
+        if message.text and message.text.strip() in {"1", "2", "3", "4", "5"} and session:
+            score = int(message.text.strip())
+            if session.get("rating") is not None:
+                await message.answer("Оценка уже сохранена. Спасибо!")
+                await asyncio.to_thread(set_user_state, user_id, None)
+                return
+            await asyncio.to_thread(set_chat_rating, token, score)
+            await asyncio.to_thread(set_user_state, user_id, None)
+            await message.answer(f"Спасибо за оценку: {score}/5 ⭐", reply_markup=get_main_keyboard())
+            await send_chat_report(session, token, score)
+        else:
+            await message.answer("Пожалуйста, отправьте оценку цифрой от 1 до 5.")
         return
 
     if state and state.startswith("waiting_for_operator:"):

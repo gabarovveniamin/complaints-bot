@@ -229,7 +229,7 @@ def get_anonymous_chat(token: str) -> dict | None:
     with sqlite3.connect(DB_PATH) as conn:
         conn.row_factory = sqlite3.Row
         row = conn.execute(
-            "SELECT token, appeal_id, user_id, operator_id, status FROM anonymous_chats WHERE token = ?", (token,)
+            "SELECT token, appeal_id, user_id, operator_id, status, rating FROM anonymous_chats WHERE token = ?", (token,)
         ).fetchone()
         return dict(row) if row else None
 

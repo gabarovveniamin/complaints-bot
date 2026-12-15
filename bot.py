@@ -205,16 +205,22 @@ async def rate_operator(callback):
         await callback.answer("Вы уже оценили этот чат.", show_alert=True)
         return
     await asyncio.to_thread(set_chat_rating, token, score)
-    messages = await asyncio.to_thread(get_chat_messages, token)
-    pdf = build_chat_pdf(session["appeal_id"], messages, score)
-    if config.GROUP_CHAT_ID:
-        await bot.send_document(
-            chat_id=config.GROUP_CHAT_ID,
-            document=(f"chat_{session['appeal_id']:04d}.pdf", pdf),
-            caption=f"📋 Чат по обращению #{session['appeal_id']:04d} завершён. Оценка оператора: {score}/5"
-        )
-    await callback.message.edit_text(f"Спасибо за оценку: {score}/5 ⭐")
     await callback.answer("Оценка сохранена")
+    try:
+        await callback.message.edit_text(f"Спасибо за оценку: {score}/5 ⭐")
+    except TelegramAPIError:
+        pass
+    if config.GROUP_CHAT_ID:
+        try:
+            messages = await asyncio.to_thread(get_chat_messages, token)
+            pdf = await asyncio.to_thread(build_chat_pdf, session["appeal_id"], messages, score)
+            await bot.send_document(
+                chat_id=config.GROUP_CHAT_ID,
+                document=(f"chat_{session['appeal_id']:04d}.pdf", pdf),
+                caption=f"📋 Чат по обращению #{session['appeal_id']:04d} завершён. Оценка оператора: {score}/5"
+            )
+        except Exception:
+            logger.exception("Не удалось сформировать или отправить PDF чата")
 
 
 @dp.message(CommandStart(), F.chat.type == "private")
@@ -480,15 +486,10 @@ async def handle_private_message(message: Message):
         session = await asyncio.to_thread(get_anonymous_chat, token)
         if session and session["status"] == "active":
             await asyncio.to_thread(save_chat_message, token, "author", str(message.content_type), message.text or message.caption or "")
-            await bot.send_message(
-                chat_id=session["operator_id"],
-                text=f"💬 Новое сообщение автора по обращению #{session['appeal_id']:04d}:"
-            )
             await bot.copy_message(
                 chat_id=session["operator_id"], from_chat_id=message.chat.id,
                 message_id=message.message_id
             )
-            await message.answer("Сообщение отправлено оператору анонимно.", reply_markup=get_chat_keyboard())
             return
         await asyncio.to_thread(set_user_state, user_id, None)
         await message.answer("Этот чат уже завершён. Если нужна помощь, подайте новое обращение.", reply_markup=get_main_keyboard())
@@ -503,7 +504,6 @@ async def handle_private_message(message: Message):
                 chat_id=session["user_id"], from_chat_id=message.chat.id,
                 message_id=message.message_id
             )
-            await message.answer("Сообщение отправлено автору анонимно.", reply_markup=get_chat_keyboard())
             return
         await asyncio.to_thread(set_user_state, user_id, None)
         await message.answer("Этот чат уже завершён.", reply_markup=get_main_keyboard())

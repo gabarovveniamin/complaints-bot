@@ -80,35 +80,32 @@ def create_appeal(user_id: int, content_type: str, preview_text: str | None = No
         )
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS anonymous_chats (
-                token TEXT PRIMARY KEY,
-                appeal_id INTEGER NOT NULL,
-                user_id INTEGER NOT NULL,
-                created_at TEXT NOT NULL,
-                operator_id INTEGER,
-                status TEXT NOT NULL DEFAULT 'new'
+                token TEXT PRIMARY KEY, appeal_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
+                created_at TEXT NOT NULL, operator_id INTEGER, status TEXT NOT NULL DEFAULT 'new',
+                rating INTEGER, report_sent INTEGER NOT NULL DEFAULT 0
             )
         """)
-        columns = {row[1] for row in cursor.execute("PRAGMA table_info(anonymous_chats)")}
-        if "operator_id" not in columns:
-            cursor.execute("ALTER TABLE anonymous_chats ADD COLUMN operator_id INTEGER")
-        if "status" not in columns:
-            cursor.execute("ALTER TABLE anonymous_chats ADD COLUMN status TEXT NOT NULL DEFAULT 'new'")
-        if "rating" not in columns:
-            cursor.execute("ALTER TABLE anonymous_chats ADD COLUMN rating INTEGER")
-        if "report_sent" not in columns:
-            cursor.execute("ALTER TABLE anonymous_chats ADD COLUMN report_sent INTEGER NOT NULL DEFAULT 0")
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS anonymous_chat_messages (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                token TEXT NOT NULL,
-                sender_role TEXT NOT NULL,
-                content_type TEXT NOT NULL,
-                content TEXT NOT NULL,
-                created_at TEXT NOT NULL
+                id INTEGER PRIMARY KEY AUTOINCREMENT, token TEXT NOT NULL, sender_role TEXT NOT NULL,
+                content_type TEXT NOT NULL, content TEXT NOT NULL, created_at TEXT NOT NULL
             )
         """)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS vk_users (
+                vk_user_id INTEGER PRIMARY KEY, token TEXT NOT NULL, created_at TEXT NOT NULL
+            )
+        """)
+        chat_columns = {row[1] for row in cursor.execute("PRAGMA table_info(anonymous_chats)")}
+        if "operator_id" not in chat_columns:
+            cursor.execute("ALTER TABLE anonymous_chats ADD COLUMN operator_id INTEGER")
+        if "status" not in chat_columns:
+            cursor.execute("ALTER TABLE anonymous_chats ADD COLUMN status TEXT NOT NULL DEFAULT 'new'")
+        if "rating" not in chat_columns:
+            cursor.execute("ALTER TABLE anonymous_chats ADD COLUMN rating INTEGER")
+        if "report_sent" not in chat_columns:
+            cursor.execute("ALTER TABLE anonymous_chats ADD COLUMN report_sent INTEGER NOT NULL DEFAULT 0")
         conn.commit()
-        return cursor.lastrowid
 
 
 def set_user_state(user_id: int, state: str | None):
@@ -224,6 +221,64 @@ def create_anonymous_chat(token: str, appeal_id: int, user_id: int):
             "INSERT INTO anonymous_chats (token, appeal_id, user_id, created_at) VALUES (?, ?, ?, ?)",
             (token, appeal_id, user_id, datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
         )
+        conn.commit()
+
+
+def create_vk_anonymous_chat(token: str, appeal_id: int, vk_user_id: int, operator_id: int):
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            "INSERT INTO anonymous_chats (token, appeal_id, user_id, created_at, operator_id, status) VALUES (?, ?, ?, ?, ?, 'active')",
+            (token, appeal_id, -abs(vk_user_id), now, operator_id)
+        )
+        conn.execute(
+            "INSERT INTO vk_users (vk_user_id, token, created_at) VALUES (?, ?, ?) "
+            "ON CONFLICT(vk_user_id) DO UPDATE SET token = excluded.token",
+            (vk_user_id, token, now)
+        )
+        conn.commit()
+
+
+def get_vk_chat(vk_user_id: int) -> dict | None:
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.row_factory = sqlite3.Row
+        row = conn.execute(
+            "SELECT c.token, c.appeal_id, c.status, c.operator_id, c.rating "
+            "FROM vk_users v JOIN anonymous_chats c ON c.token = v.token WHERE v.vk_user_id = ?",
+            (vk_user_id,)
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def get_vk_user_for_token(token: str) -> int | None:
+    with sqlite3.connect(DB_PATH) as conn:
+        row = conn.execute("SELECT vk_user_id FROM vk_users WHERE token = ?", (token,)).fetchone()
+        return row[0] if row else None
+
+
+def get_vk_user_for_appeal(appeal_id: int) -> int | None:
+    with sqlite3.connect(DB_PATH) as conn:
+        row = conn.execute(
+            "SELECT v.vk_user_id FROM vk_users v JOIN anonymous_chats c ON c.token = v.token WHERE c.appeal_id = ?",
+            (appeal_id,)
+        ).fetchone()
+        return row[0] if row else None
+
+
+def create_vk_appeal(vk_user_id: int, preview_text: str) -> int:
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.execute(
+            "INSERT INTO appeals (user_id, created_at, content_type, preview_text) VALUES (?, ?, 'text', ?)",
+            (-abs(vk_user_id), now, preview_text[:500])
+        )
+        conn.commit()
+        return cursor.lastrowid
+
+
+def close_vk_chat(token: str):
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute("UPDATE anonymous_chats SET status = 'closed' WHERE token = ?", (token,))
         conn.commit()
 
 

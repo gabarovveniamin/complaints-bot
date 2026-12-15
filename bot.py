@@ -33,6 +33,11 @@ from database import (
     get_chat_messages,
     set_chat_rating,
     claim_chat_report,
+    get_vk_chat,
+    create_vk_appeal,
+    create_vk_anonymous_chat,
+    get_vk_user_for_token,
+    close_vk_chat,
 )
 
 # Настройка логирования
@@ -241,6 +246,82 @@ async def delayed_unrated_report(token: str):
         await send_chat_report(session, token, None)
 
 
+async def send_vk_message(vk_user_id: int, text: str):
+    import aiohttp
+    if not config.VK_GROUP_TOKEN:
+        raise RuntimeError("VK_GROUP_TOKEN не настроен")
+    async with aiohttp.ClientSession() as client:
+        async with client.post(
+            "https://api.vk.com/method/messages.send",
+            data={
+                "user_id": vk_user_id,
+                "random_id": secrets.randbelow(2_000_000_000),
+                "message": text,
+                "access_token": config.VK_GROUP_TOKEN,
+                "v": "5.199",
+            },
+        ) as response:
+            result = await response.json()
+            if "error" in result:
+                raise RuntimeError(f"VK API error: {result['error']}")
+
+
+async def process_vk_event(event: dict) -> str:
+    if event.get("type") == "confirmation":
+        return config.VK_CONFIRMATION_CODE
+    if config.VK_SECRET_KEY and event.get("secret") != config.VK_SECRET_KEY:
+        logger.warning("VK callback rejected: invalid secret")
+        return "ok"
+    if event.get("type") != "message_new":
+        return "ok"
+
+    obj = event.get("object", {})
+    message = obj.get("message", obj)
+    vk_user_id = message.get("from_id")
+    text = (message.get("text") or "").strip()
+    if not vk_user_id or vk_user_id <= 0:
+        return "ok"
+
+    session = await asyncio.to_thread(get_vk_chat, vk_user_id)
+    if session and session["status"] == "closed":
+        score_text = text.strip()
+        if score_text in {"1", "2", "3", "4", "5"}:
+            score = int(score_text)
+            await asyncio.to_thread(set_chat_rating, session["token"], score)
+            await send_vk_message(vk_user_id, f"Спасибо за оценку: {score}/5 ⭐")
+            await send_chat_report(session, session["token"], score)
+        else:
+            await send_vk_message(vk_user_id, "Чат завершён. Чтобы оценить оператора, отправьте цифру от 1 до 5.")
+        return "ok"
+    if session and session["status"] == "active":
+        token = session["token"]
+        if text == "🔒 Завершить чат":
+            await asyncio.to_thread(close_vk_chat, token)
+            await asyncio.to_thread(set_user_state, session["operator_id"], None)
+            await send_vk_message(vk_user_id, "🔒 Анонимный чат завершён. Напишите оценку работы оператора цифрой от 1 до 5.")
+            return "ok"
+        await asyncio.to_thread(save_chat_message, token, "author", "text", text or "[вложение]")
+        await bot.send_message(session["operator_id"], f"💬 Анонимный ответ по обращению #{session['appeal_id']:04d}:")
+        await bot.send_message(session["operator_id"], text or "[Пользователь прислал вложение в VK]")
+        return "ok"
+
+    token = secrets.token_urlsafe(24)
+    if not config.ADMIN_USER_ID:
+        logger.error("ADMIN_USER_ID должен быть задан, чтобы VK обращения получили оператора")
+        return "ok"
+    appeal_id = await asyncio.to_thread(create_vk_appeal, vk_user_id, text or "[вложение]")
+    await asyncio.to_thread(create_vk_anonymous_chat, token, appeal_id, vk_user_id, config.ADMIN_USER_ID)
+    await asyncio.to_thread(save_chat_message, token, "author", "text", text or "[вложение]")
+    await send_vk_message(vk_user_id, "🛡️ Обращение принято анонимно. Оператор ответит сюда. Напишите «🔒 Завершить чат», чтобы закрыть чат.")
+    if config.GROUP_CHAT_ID:
+        await bot.send_message(
+            config.GROUP_CHAT_ID,
+            f"🚨 Новое VK обращение #{appeal_id:04d}\n🛡 Анонимное обращение\n"
+            f"Оператор: ответьте командой /vkответ {appeal_id} текст"
+        )
+    return "ok"
+
+
 def schedule_unrated_report(token: str):
     """Один таймер для обычного polling и serverless webhook вызовов."""
     try:
@@ -287,6 +368,25 @@ async def cmd_get_id(message: Message):
         )
 
     await message.answer(response)
+
+
+@dp.message(Command("vkответ"), F.chat.type.in_({"group", "supergroup"}))
+async def cmd_vk_reply(message: Message):
+    parts = (message.text or "").split(maxsplit=2)
+    if len(parts) < 3 or not parts[1].isdigit():
+        await message.answer("Формат: /vkответ НОМЕР текст ответа")
+        return
+    appeal_id, reply_text = int(parts[1]), parts[2]
+    from database import get_vk_user_for_appeal
+    vk_user_id = await asyncio.to_thread(get_vk_user_for_appeal, appeal_id)
+    if not vk_user_id:
+        await message.answer("Для этого обращения VK-чат не найден.")
+        return
+    await send_vk_message(vk_user_id, reply_text)
+    session = await asyncio.to_thread(get_vk_chat, vk_user_id)
+    if session:
+        await asyncio.to_thread(save_chat_message, session["token"], "operator", "text", reply_text)
+    await message.answer("Ответ отправлен автору анонимно.")
 
 
 @dp.message(Command("broadcast"), F.chat.type == "private")

@@ -10,7 +10,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -55,6 +55,20 @@ async def process_telegram_update(request: Request):
     except Exception as e:
         logger.error(f"Ошибка при обработке вебхука: {e}", exc_info=True)
         return {"ok": True, "error": str(e)}
+
+
+async def process_vk_callback(request: Request):
+    if init_error:
+        return JSONResponse(status_code=500, content={"ok": False, "error": "Bot not initialized"})
+    try:
+        import config
+        from bot import process_vk_event
+        event = await request.json()
+        result = await process_vk_event(event)
+        return PlainTextResponse(result)
+    except Exception as e:
+        logger.error("VK callback processing failed: %s", e, exc_info=True)
+        return "ok"
 
 
 async def process_set_webhook(request: Request):
@@ -117,6 +131,8 @@ async def process_webhook_info():
 async def catch_all(request: Request, path: str = ""):
     """Универсальный роут для любых путей на Vercel."""
     if request.method == "POST":
+        if path.strip("/").lower() in {"vk", "vk_callback"}:
+            return await process_vk_callback(request)
         return await process_telegram_update(request)
 
     clean_path = path.lower()

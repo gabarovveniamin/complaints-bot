@@ -6,6 +6,9 @@ BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+VK_GROUP_TOKEN = os.getenv("VK_GROUP_TOKEN", "").strip()
+VK_CONFIRMATION_CODE = os.getenv("VK_CONFIRMATION_CODE", "").strip()
+VK_SECRET_KEY = os.getenv("VK_SECRET_KEY", "").strip()
 
 # GROUP_CHAT_ID может быть числом (-100...) или строкой
 _group_id_raw = os.getenv("GROUP_CHAT_ID", "").strip()

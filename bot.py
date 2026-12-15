@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import secrets
+from datetime import timedelta
 from io import BytesIO
 from html import escape
 from datetime import datetime
@@ -31,6 +32,7 @@ from database import (
     save_chat_message,
     get_chat_messages,
     set_chat_rating,
+    claim_chat_report,
 )
 
 # Настройка логирования
@@ -186,11 +188,15 @@ async def cmd_anonymous_chat_start(message: Message):
         )
 
 
-async def send_chat_report(session: dict, token: str, score: int):
+async def send_chat_report(session: dict, token: str, score: int | None):
     if not config.GROUP_CHAT_ID:
         logger.error("GROUP_CHAT_ID не настроен: отчёт по чату не отправлен")
         return
-    caption = f"📋 Чат по обращению #{session['appeal_id']:04d} завершён. Оценка оператора: {score}/5"
+    if not await asyncio.to_thread(claim_chat_report, token):
+        logger.info("Отчёт по чату %s уже отправлялся", token)
+        return
+    rating_text = f"{score}/5" if score is not None else "не оценено"
+    caption = f"📋 Чат по обращению #{session['appeal_id']:04d} завершён. Оценка оператора: {rating_text}"
     try:
         # Сначала гарантированно отправляем группе сам результат оценки.
         await bot.send_message(chat_id=config.GROUP_CHAT_ID, text=caption)
@@ -207,7 +213,7 @@ async def send_chat_report(session: dict, token: str, score: int):
                 "content": "История переписки недоступна в хранилище Vercel.",
                 "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             }]
-        pdf = await asyncio.to_thread(build_chat_pdf, session["appeal_id"], messages, score)
+        pdf = await asyncio.to_thread(build_chat_pdf, session["appeal_id"], messages, score or 0)
         await bot.send_document(
             chat_id=config.GROUP_CHAT_ID,
             document=(f"chat_{session['appeal_id']:04d}.pdf", pdf),
@@ -226,6 +232,22 @@ async def send_chat_report(session: dict, token: str, score: int):
             await bot.send_message(chat_id=config.GROUP_CHAT_ID, text="\n".join(report)[:4000])
         except Exception:
             logger.exception("Не удалось отправить и текстовый отчёт в группу")
+
+
+async def delayed_unrated_report(token: str):
+    await asyncio.sleep(120)
+    session = await asyncio.to_thread(get_anonymous_chat, token)
+    if session and session["status"] == "closed" and session.get("rating") is None:
+        await send_chat_report(session, token, None)
+
+
+def schedule_unrated_report(token: str):
+    """Один таймер для обычного polling и serverless webhook вызовов."""
+    try:
+        loop = asyncio.get_running_loop()
+        loop.call_later(120, lambda: asyncio.create_task(delayed_unrated_report(token)))
+    except RuntimeError:
+        logger.exception("Не удалось запланировать отложенный отчёт")
 
 
 @dp.message(CommandStart(), F.chat.type == "private")
@@ -463,6 +485,7 @@ async def handle_private_message(message: Message):
             if session["operator_id"]:
                 await asyncio.to_thread(set_user_state, session["operator_id"], None)
             await message.answer("🔒 Анонимный чат завершён.", reply_markup=get_main_keyboard())
+            schedule_unrated_report(token)
             if user_id == session["user_id"]:
                 try:
                     await bot.send_message(

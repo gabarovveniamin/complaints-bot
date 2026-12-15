@@ -95,6 +95,8 @@ def create_appeal(user_id: int, content_type: str, preview_text: str | None = No
             cursor.execute("ALTER TABLE anonymous_chats ADD COLUMN status TEXT NOT NULL DEFAULT 'new'")
         if "rating" not in columns:
             cursor.execute("ALTER TABLE anonymous_chats ADD COLUMN rating INTEGER")
+        if "report_sent" not in columns:
+            cursor.execute("ALTER TABLE anonymous_chats ADD COLUMN report_sent INTEGER NOT NULL DEFAULT 0")
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS anonymous_chat_messages (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -229,7 +231,7 @@ def get_anonymous_chat(token: str) -> dict | None:
     with sqlite3.connect(DB_PATH) as conn:
         conn.row_factory = sqlite3.Row
         row = conn.execute(
-            "SELECT token, appeal_id, user_id, operator_id, status, rating FROM anonymous_chats WHERE token = ?", (token,)
+            "SELECT token, appeal_id, user_id, operator_id, status, rating, report_sent FROM anonymous_chats WHERE token = ?", (token,)
         ).fetchone()
         return dict(row) if row else None
 
@@ -276,3 +278,14 @@ def set_chat_rating(token: str, rating: int):
             (rating, token)
         )
         conn.commit()
+
+
+def claim_chat_report(token: str) -> bool:
+    """Атомарно помечает отчёт отправленным, чтобы не было дублей таймера и оценки."""
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.execute(
+            "UPDATE anonymous_chats SET report_sent = 1 WHERE token = ? AND report_sent = 0",
+            (token,)
+        )
+        conn.commit()
+        return cursor.rowcount > 0

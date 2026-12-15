@@ -79,6 +79,29 @@ def get_cancel_keyboard() -> ReplyKeyboardMarkup:
 
 # ===================== ОБРАБОТЧИКИ КОМАНД И КНОПОК =====================
 
+@dp.message(CommandStart(deep_link=True), F.chat.type == "private")
+async def cmd_anonymous_chat_start(message: Message):
+    """Открывает анонимный чат оператору по deep link из группы."""
+    args = (message.text or "").split(maxsplit=1)
+    payload = args[1] if len(args) > 1 else ""
+    token = payload[len("chat_"):] if payload.startswith("chat_") else ""
+    session = await asyncio.to_thread(get_anonymous_chat, token) if token else None
+    if not session:
+        await message.answer("Ссылка на анонимный чат недействительна или устарела.")
+        return
+
+    await asyncio.to_thread(set_user_state, message.from_user.id, f"operator:{token}")
+    await asyncio.to_thread(set_user_state, session["user_id"], f"waiting_for_operator:{token}")
+    await message.answer(
+        f"Анонимный чат по обращению #{session['appeal_id']:04d} открыт. "
+        "Отправьте сообщение сюда — бот передаст его автору без вашего профиля."
+    )
+    await bot.send_message(
+        chat_id=session["user_id"],
+        text=f"💬 Оператор начал анонимный чат по обращению #{session['appeal_id']:04d}. Можете ответить сообщением сюда."
+    )
+
+
 @dp.message(CommandStart(), F.chat.type == "private")
 async def cmd_start(message: Message):
     """Приветственное сообщение при старте бота."""
@@ -220,22 +243,6 @@ async def finish_complaint(message: Message):
     user_id = message.from_user.id if message.from_user else 0
     state = await asyncio.to_thread(get_user_state, user_id)
 
-    # Ответы автора обращения доставляются операторам без пересылки профиля.
-    if state and state.startswith("waiting_for_operator:"):
-        token = state.split(":", 1)[1]
-        session = await asyncio.to_thread(get_anonymous_chat, token)
-        if session and config.GROUP_CHAT_ID:
-            await bot.send_message(
-                chat_id=config.GROUP_CHAT_ID,
-                text=f"💬 Ответ автора по обращению #{session['appeal_id']:04d}:"
-            )
-            await bot.copy_message(
-                chat_id=config.GROUP_CHAT_ID, from_chat_id=message.chat.id,
-                message_id=message.message_id
-            )
-            await message.answer("Ответ передан операторам анонимно.")
-            return
-
     if state != "waiting_for_complaint":
         await message.answer(
             "Нет незавершенной жалобы. Нажмите «📝 Подать жалобу», чтобы начать.",
@@ -282,7 +289,7 @@ async def finish_complaint(message: Message):
             )
             await bot.send_message(chat_id=config.GROUP_CHAT_ID, text=header)
             for pending_message in pending_messages:
-                await bot.forward_message(
+                await bot.copy_message(
                     chat_id=config.GROUP_CHAT_ID,
                     from_chat_id=message.chat.id,
                     message_id=pending_message["message_id"]
@@ -309,26 +316,6 @@ async def finish_complaint(message: Message):
     await message.answer(confirmation_text, reply_markup=get_main_keyboard())
 
 
-@dp.message(CommandStart(deep_link=True), F.chat.type == "private")
-async def cmd_anonymous_chat_start(message: Message):
-    """Принимает вход оператора в анонимный чат по ссылке из группы."""
-    args = (message.text or "").split(maxsplit=1)
-    token = args[1][5:] if len(args) > 1 and args[1].startswith("chat_") else ""
-    session = await asyncio.to_thread(get_anonymous_chat, token) if token else None
-    if not session:
-        await message.answer("Ссылка на анонимный чат недействительна.")
-        return
-    await message.answer(
-        f"Анонимный чат по обращению #{session['appeal_id']:04d} открыт. "
-        "Отправьте сюда сообщение — бот передаст его автору без раскрытия вашего профиля."
-    )
-    await bot.send_message(
-        chat_id=session["user_id"],
-        text=f"💬 Оператор начал анонимный чат по обращению #{session['appeal_id']:04d}. Можете ответить сообщением сюда."
-    )
-    await asyncio.to_thread(set_user_state, message.from_user.id, f"operator:{token}")
-    await asyncio.to_thread(set_user_state, session["user_id"], f"waiting_for_operator:{token}")
-
 @dp.message(F.chat.type == "private")
 async def handle_private_message(message: Message):
     """
@@ -338,6 +325,21 @@ async def handle_private_message(message: Message):
     """
     user_id = message.from_user.id if message.from_user else 0
     state = await asyncio.to_thread(get_user_state, user_id)
+
+    if state and state.startswith("waiting_for_operator:"):
+        token = state.split(":", 1)[1]
+        session = await asyncio.to_thread(get_anonymous_chat, token)
+        if session and config.GROUP_CHAT_ID:
+            await bot.send_message(
+                chat_id=config.GROUP_CHAT_ID,
+                text=f"💬 Ответ автора по обращению #{session['appeal_id']:04d}:"
+            )
+            await bot.copy_message(
+                chat_id=config.GROUP_CHAT_ID, from_chat_id=message.chat.id,
+                message_id=message.message_id
+            )
+            await message.answer("Ответ передан операторам анонимно.")
+            return
 
     if state and state.startswith("operator:"):
         token = state.split(":", 1)[1]

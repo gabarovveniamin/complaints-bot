@@ -57,18 +57,16 @@ async def process_telegram_update(request: Request):
         return {"ok": True, "error": str(e)}
 
 
-async def process_vk_callback(request: Request):
-    if init_error:
-        return JSONResponse(status_code=500, content={"ok": False, "error": "Bot not initialized"})
+async def process_vk_callback(request: Request, event: dict | None = None):
     try:
-        import config
         from bot import process_vk_event
-        event = await request.json()
+        if event is None:
+            event = await request.json()
         result = await process_vk_event(event)
         return PlainTextResponse(result)
     except Exception as e:
         logger.error("VK callback processing failed: %s", e, exc_info=True)
-        return "ok"
+        return PlainTextResponse("ok")
 
 
 async def process_set_webhook(request: Request):
@@ -131,8 +129,20 @@ async def process_webhook_info():
 async def catch_all(request: Request, path: str = ""):
     """Универсальный роут для любых путей на Vercel."""
     if request.method == "POST":
-        if path.strip("/").lower() in {"vk", "vk_callback"}:
-            return await process_vk_callback(request)
+        # Vercel rewrites may hide the original /vk path. Identify VK Callback
+        # payloads by their schema before trying to parse them as Telegram Update.
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = {}
+        if path.strip("/").lower() in {"vk", "vk_callback"} or (
+            isinstance(payload, dict) and "type" in payload and "group_id" in payload
+            and "update_id" not in payload
+        ):
+            if payload.get("type") == "confirmation":
+                import config
+                return PlainTextResponse(config.VK_CONFIRMATION_CODE)
+            return await process_vk_callback(request, payload)
         return await process_telegram_update(request)
 
     clean_path = path.lower()

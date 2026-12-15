@@ -78,6 +78,14 @@ def create_appeal(user_id: int, content_type: str, preview_text: str | None = No
             """,
             (user_id, now_str, content_type, preview_text)
         )
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS anonymous_chats (
+                token TEXT PRIMARY KEY,
+                appeal_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                created_at TEXT NOT NULL
+            )
+        """)
         conn.commit()
         return cursor.lastrowid
 
@@ -187,3 +195,21 @@ def get_all_users() -> list[int]:
         cursor = conn.cursor()
         cursor.execute("SELECT user_id FROM users ORDER BY user_id")
         return [row[0] for row in cursor.fetchall()]
+
+
+def create_anonymous_chat(token: str, appeal_id: int, user_id: int):
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            "INSERT INTO anonymous_chats (token, appeal_id, user_id, created_at) VALUES (?, ?, ?, ?)",
+            (token, appeal_id, user_id, datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+        )
+        conn.commit()
+
+
+def get_anonymous_chat(token: str) -> dict | None:
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.row_factory = sqlite3.Row
+        row = conn.execute(
+            "SELECT token, appeal_id, user_id FROM anonymous_chats WHERE token = ?", (token,)
+        ).fetchone()
+        return dict(row) if row else None

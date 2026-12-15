@@ -1,6 +1,10 @@
 {
   "rewrites": [
     {
+      "source": "/vk",
+      "destination": "/api/vk.py"
+    },
+    {
       "source": "/(.*)",
       "destination": "/api/index.py"
     }

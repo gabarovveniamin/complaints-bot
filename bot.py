@@ -188,9 +188,16 @@ async def cmd_anonymous_chat_start(message: Message):
 
 async def send_chat_report(session: dict, token: str, score: int):
     if not config.GROUP_CHAT_ID:
+        logger.error("GROUP_CHAT_ID не настроен: отчёт по чату не отправлен")
         return
     try:
         messages = await asyncio.to_thread(get_chat_messages, token)
+        if not messages:
+            messages = [{
+                "sender_role": "author", "content_type": "info",
+                "content": "История переписки недоступна в хранилище Vercel.",
+                "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            }]
         pdf = await asyncio.to_thread(build_chat_pdf, session["appeal_id"], messages, score)
         await bot.send_document(
             chat_id=config.GROUP_CHAT_ID,
@@ -198,7 +205,18 @@ async def send_chat_report(session: dict, token: str, score: int):
             caption=f"📋 Чат по обращению #{session['appeal_id']:04d} завершён. Оценка оператора: {score}/5"
         )
     except Exception:
-        logger.exception("Не удалось сформировать или отправить PDF чата")
+        logger.exception("Не удалось сформировать или отправить PDF чата; отправляю текстовый отчёт")
+        try:
+            messages = await asyncio.to_thread(get_chat_messages, token)
+            report = [f"📋 Чат #{session['appeal_id']:04d} завершён. Оценка оператора: {score}/5"]
+            for item in messages:
+                label = "Автор" if item["sender_role"] == "author" else "Оператор"
+                report.append(f"{label} · {item['created_at']}: {item['content'] or '[' + item['content_type'] + ']'}")
+            if len(report) == 1:
+                report.append("История переписки недоступна в хранилище Vercel.")
+            await bot.send_message(chat_id=config.GROUP_CHAT_ID, text="\n".join(report)[:4000])
+        except Exception:
+            logger.exception("Не удалось отправить и текстовый отчёт в группу")
 
 
 @dp.message(CommandStart(), F.chat.type == "private")

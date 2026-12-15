@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import secrets
+from io import BytesIO
 from html import escape
 from datetime import datetime
 
@@ -9,7 +10,7 @@ from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramAPIError, TelegramForbiddenError
 from aiogram.client.default import DefaultBotProperties
 from aiogram.filters import CommandStart, Command
-from aiogram.types import Message, ReplyKeyboardMarkup, KeyboardButton
+from aiogram.types import Message, ReplyKeyboardMarkup, KeyboardButton, InlineKeyboardMarkup, InlineKeyboardButton
 
 import config
 from database import (
@@ -25,6 +26,11 @@ from database import (
     get_all_users,
     create_anonymous_chat,
     get_anonymous_chat,
+    activate_anonymous_chat,
+    finish_anonymous_chat,
+    save_chat_message,
+    get_chat_messages,
+    set_chat_rating,
 )
 
 # Настройка логирования
@@ -77,6 +83,75 @@ def get_cancel_keyboard() -> ReplyKeyboardMarkup:
     )
 
 
+def get_chat_keyboard() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        keyboard=[[KeyboardButton(text="🔒 Завершить чат")]],
+        resize_keyboard=True
+    )
+
+
+def get_rating_keyboard(token: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text=str(score), callback_data=f"rate:{token}:{score}")
+        for score in range(1, 6)
+    ]])
+
+
+def build_chat_pdf(appeal_id: int, messages: list[dict], rating: int) -> BytesIO:
+    from reportlab.lib.pagesizes import A4
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont
+    from reportlab.pdfgen import canvas
+    from reportlab.lib.utils import simpleSplit
+    from pathlib import Path
+
+    pdf = BytesIO()
+    page = canvas.Canvas(pdf, pagesize=A4)
+    width, height = A4
+    font_name = "Helvetica"
+    font_bold = "Helvetica-Bold"
+    font_candidates = [
+        Path("C:/Windows/Fonts/arial.ttf"), Path("C:/Windows/Fonts/arialbd.ttf"),
+        Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+        Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
+    ]
+    regular_path, bold_path = next(((a, b) for a, b in zip(font_candidates[::2], font_candidates[1::2]) if a.exists() and b.exists()), (None, None))
+    if regular_path:
+        pdfmetrics.registerFont(TTFont("ChatFont", str(regular_path)))
+        pdfmetrics.registerFont(TTFont("ChatFontBold", str(bold_path)))
+        font_name, font_bold = "ChatFont", "ChatFontBold"
+
+    y = height - 48
+    page.setFont(font_bold, 15)
+    page.drawString(48, y, f"Анонимный чат по обращению #{appeal_id:04d}")
+    y -= 24
+    page.setFont(font_name, 10)
+    page.drawString(48, y, f"Оценка оператора: {rating}/5")
+    y -= 28
+    for item in messages:
+        label = "Автор" if item["sender_role"] == "author" else "Оператор"
+        stamp = f"{label} · {item['created_at']}"
+        text = item["content"] or f"[{item['content_type']}]"
+        page.setFont(font_bold, 10)
+        page.drawString(48, y, stamp)
+        y -= 15
+        page.setFont(font_name, 10)
+        for line in simpleSplit(text, font_name, 10, width - 96):
+            if y < 48:
+                page.showPage()
+                y = height - 48
+                page.setFont(font_name, 10)
+            page.drawString(48, y, line)
+            y -= 14
+        y -= 10
+        if y < 48:
+            page.showPage()
+            y = height - 48
+    page.save()
+    pdf.seek(0)
+    return pdf
+
+
 # ===================== ОБРАБОТЧИКИ КОМАНД И КНОПОК =====================
 
 @dp.message(CommandStart(deep_link=True), F.chat.type == "private")
@@ -90,16 +165,56 @@ async def cmd_anonymous_chat_start(message: Message):
         await message.answer("Ссылка на анонимный чат недействительна или устарела.")
         return
 
+    if session["status"] == "closed":
+        await message.answer("Этот анонимный чат уже завершён.")
+        return
+    if session["status"] == "active" and session["operator_id"] != message.from_user.id:
+        await message.answer("С этим обращением уже работает другой оператор.")
+        return
+    if session["status"] == "new":
+        claimed = await asyncio.to_thread(activate_anonymous_chat, token, message.from_user.id)
+        if not claimed:
+            await message.answer("Не удалось открыть чат. Обновите ссылку в группе и попробуйте ещё раз.")
+            return
+
     await asyncio.to_thread(set_user_state, message.from_user.id, f"operator:{token}")
     await asyncio.to_thread(set_user_state, session["user_id"], f"waiting_for_operator:{token}")
     await message.answer(
-        f"Анонимный чат по обращению #{session['appeal_id']:04d} открыт. "
-        "Отправьте сообщение сюда — бот передаст его автору без вашего профиля."
+        f"💬 Анонимный чат по обращению #{session['appeal_id']:04d} открыт.\n"
+        "Пишите сюда — сообщения пойдут только автору. Завершите чат кнопкой ниже.",
+        reply_markup=get_chat_keyboard()
     )
-    await bot.send_message(
-        chat_id=session["user_id"],
-        text=f"💬 Оператор начал анонимный чат по обращению #{session['appeal_id']:04d}. Можете ответить сообщением сюда."
-    )
+    if session["status"] == "active":
+        await bot.send_message(
+            chat_id=session["user_id"],
+            text=f"💬 Оператор начал анонимный чат по обращению #{session['appeal_id']:04d}.\n"
+                 "Пишите сюда, чтобы ответить. Завершить переписку можно кнопкой ниже.",
+            reply_markup=get_chat_keyboard()
+        )
+
+
+@dp.callback_query(F.data.startswith("rate:"))
+async def rate_operator(callback):
+    _, token, score_text = callback.data.split(":", 2)
+    score = int(score_text)
+    session = await asyncio.to_thread(get_anonymous_chat, token)
+    if not session or session["user_id"] != callback.from_user.id or session["status"] != "closed":
+        await callback.answer("Оценка недоступна.", show_alert=True)
+        return
+    if session.get("rating") is not None:
+        await callback.answer("Вы уже оценили этот чат.", show_alert=True)
+        return
+    await asyncio.to_thread(set_chat_rating, token, score)
+    messages = await asyncio.to_thread(get_chat_messages, token)
+    pdf = build_chat_pdf(session["appeal_id"], messages, score)
+    if config.GROUP_CHAT_ID:
+        await bot.send_document(
+            chat_id=config.GROUP_CHAT_ID,
+            document=(f"chat_{session['appeal_id']:04d}.pdf", pdf),
+            caption=f"📋 Чат по обращению #{session['appeal_id']:04d} завершён. Оценка оператора: {score}/5"
+        )
+    await callback.message.edit_text(f"Спасибо за оценку: {score}/5 ⭐")
+    await callback.answer("Оценка сохранена")
 
 
 @dp.message(CommandStart(), F.chat.type == "private")
@@ -326,31 +441,73 @@ async def handle_private_message(message: Message):
     user_id = message.from_user.id if message.from_user else 0
     state = await asyncio.to_thread(get_user_state, user_id)
 
+    if message.text == "🔒 Завершить чат" and state and (
+        state.startswith("operator:") or state.startswith("waiting_for_operator:")
+    ):
+        token = state.split(":", 1)[1]
+        session = await asyncio.to_thread(get_anonymous_chat, token)
+        if session and session["status"] == "active":
+            await asyncio.to_thread(finish_anonymous_chat, token)
+            await asyncio.to_thread(set_user_state, session["user_id"], f"rating:{token}")
+            if session["operator_id"]:
+                await asyncio.to_thread(set_user_state, session["operator_id"], None)
+            await message.answer("🔒 Анонимный чат завершён.", reply_markup=get_main_keyboard())
+            if user_id == session["user_id"]:
+                try:
+                    await bot.send_message(
+                        session["operator_id"], "🔒 Автор завершил анонимный чат.",
+                        reply_markup=get_main_keyboard()
+                    )
+                except TelegramAPIError:
+                    logger.info("Собеседник недоступен при закрытии анонимного чата")
+                await message.answer(
+                    "Оцените работу оператора от 1 до 5:",
+                    reply_markup=get_rating_keyboard(token)
+                )
+            else:
+                try:
+                    await bot.send_message(
+                        session["user_id"],
+                        "🔒 Анонимный чат завершён. Оцените работу оператора от 1 до 5:",
+                        reply_markup=get_rating_keyboard(token)
+                    )
+                except TelegramAPIError:
+                    logger.info("Автор недоступен для оценки чата")
+        return
+
     if state and state.startswith("waiting_for_operator:"):
         token = state.split(":", 1)[1]
         session = await asyncio.to_thread(get_anonymous_chat, token)
-        if session and config.GROUP_CHAT_ID:
+        if session and session["status"] == "active":
+            await asyncio.to_thread(save_chat_message, token, "author", str(message.content_type), message.text or message.caption or "")
             await bot.send_message(
-                chat_id=config.GROUP_CHAT_ID,
-                text=f"💬 Ответ автора по обращению #{session['appeal_id']:04d}:"
+                chat_id=session["operator_id"],
+                text=f"💬 Новое сообщение автора по обращению #{session['appeal_id']:04d}:"
             )
             await bot.copy_message(
-                chat_id=config.GROUP_CHAT_ID, from_chat_id=message.chat.id,
+                chat_id=session["operator_id"], from_chat_id=message.chat.id,
                 message_id=message.message_id
             )
-            await message.answer("Ответ передан операторам анонимно.")
+            await message.answer("Сообщение отправлено оператору анонимно.", reply_markup=get_chat_keyboard())
             return
+        await asyncio.to_thread(set_user_state, user_id, None)
+        await message.answer("Этот чат уже завершён. Если нужна помощь, подайте новое обращение.", reply_markup=get_main_keyboard())
+        return
 
     if state and state.startswith("operator:"):
         token = state.split(":", 1)[1]
         session = await asyncio.to_thread(get_anonymous_chat, token)
-        if session:
+        if session and session["status"] == "active" and session["operator_id"] == user_id:
+            await asyncio.to_thread(save_chat_message, token, "operator", str(message.content_type), message.text or message.caption or "")
             await bot.copy_message(
                 chat_id=session["user_id"], from_chat_id=message.chat.id,
                 message_id=message.message_id
             )
-            await message.answer("Сообщение анонимно доставлено автору.")
+            await message.answer("Сообщение отправлено автору анонимно.", reply_markup=get_chat_keyboard())
             return
+        await asyncio.to_thread(set_user_state, user_id, None)
+        await message.answer("Этот чат уже завершён.", reply_markup=get_main_keyboard())
+        return
 
     # Если пользователь НЕ нажимал "Подать жалобу"
     if state != "waiting_for_complaint":

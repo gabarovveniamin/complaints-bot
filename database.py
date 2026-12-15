@@ -83,9 +83,28 @@ def create_appeal(user_id: int, content_type: str, preview_text: str | None = No
                 token TEXT PRIMARY KEY,
                 appeal_id INTEGER NOT NULL,
                 user_id INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                operator_id INTEGER,
+                status TEXT NOT NULL DEFAULT 'new'
+            )
+        """)
+        columns = {row[1] for row in cursor.execute("PRAGMA table_info(anonymous_chats)")}
+        if "operator_id" not in columns:
+            cursor.execute("ALTER TABLE anonymous_chats ADD COLUMN operator_id INTEGER")
+        if "status" not in columns:
+            cursor.execute("ALTER TABLE anonymous_chats ADD COLUMN status TEXT NOT NULL DEFAULT 'new'")
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS anonymous_chat_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                token TEXT NOT NULL,
+                sender_role TEXT NOT NULL,
+                content_type TEXT NOT NULL,
+                content TEXT NOT NULL,
                 created_at TEXT NOT NULL
             )
         """)
+        if "rating" not in columns:
+            cursor.execute("ALTER TABLE anonymous_chats ADD COLUMN rating INTEGER")
         conn.commit()
         return cursor.lastrowid
 
@@ -210,6 +229,47 @@ def get_anonymous_chat(token: str) -> dict | None:
     with sqlite3.connect(DB_PATH) as conn:
         conn.row_factory = sqlite3.Row
         row = conn.execute(
-            "SELECT token, appeal_id, user_id FROM anonymous_chats WHERE token = ?", (token,)
+            "SELECT token, appeal_id, user_id, operator_id, status FROM anonymous_chats WHERE token = ?", (token,)
         ).fetchone()
         return dict(row) if row else None
+
+
+def activate_anonymous_chat(token: str, operator_id: int) -> bool:
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.execute(
+            "UPDATE anonymous_chats SET operator_id = ?, status = 'active' WHERE token = ? AND status = 'new'",
+            (operator_id, token)
+        )
+        conn.commit()
+        return cursor.rowcount > 0
+
+
+def finish_anonymous_chat(token: str):
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute("UPDATE anonymous_chats SET status = 'closed' WHERE token = ?", (token,))
+        conn.commit()
+
+
+def save_chat_message(token: str, sender_role: str, content_type: str, content: str):
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            "INSERT INTO anonymous_chat_messages (token, sender_role, content_type, content, created_at) VALUES (?, ?, ?, ?, ?)",
+            (token, sender_role, content_type, content, datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+        )
+        conn.commit()
+
+
+def get_chat_messages(token: str) -> list[dict]:
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            "SELECT sender_role, content_type, content, created_at FROM anonymous_chat_messages WHERE token = ? ORDER BY id",
+            (token,)
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+
+def set_chat_rating(token: str, rating: int):
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute("UPDATE anonymous_chats SET rating = ? WHERE token = ?", (rating, token))
+        conn.commit()
